@@ -5,6 +5,7 @@
 # 构建产物
 build_check/
 build_exe/
+bbuild_exe_ace/
 *.onefile-build/
 qt_min_build/
 dist/
