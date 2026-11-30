@@ -699,9 +699,19 @@ class TrackMap(pg.PlotWidget):
         """
         if self._dx is None or not len(self._dx):
             return
+        x0 = float(self._dx.min())
+        x1 = float(self._dx.max())
+        y0 = float(self._dy.min())
+        y1 = float(self._dy.max())
+        if not all(np.isfinite((x0, x1, y0, y1))) or max(x1 - x0, y1 - y0) <= 0:
+            return
+        if self.width() < 40 or self.height() < 40:
+            # Framing a degenerate view poisons the aspect-locked plot; wait
+            # for resizeEvent to call us again with a real size.
+            return
         self.getPlotItem().vb.setRange(
-            xRange=(float(self._dx.min()), float(self._dx.max())),
-            yRange=(float(self._dy.min()), float(self._dy.max())),
+            xRange=(x0, x1),
+            yRange=(y0, y1),
             padding=0.08,
             disableAutoRange=True,
         )
@@ -1503,24 +1513,32 @@ class TelemetryWindow(QMainWindow):
         if run is None:
             self.track_map.show_message(tr("没有数据"))
             return
-        path = getattr(self, "_map_path", None)
-        if getattr(self, "_map_run_id", None) != run.id:
-            path = acr_track.build_path(run)
-            self._map_path = path
-            self._map_run_id = run.id
-        if path is None:
-            self.track_map.show_message(tr("此 run 无赛道数据"))
-            self.map_hint.setText(tr("需要 velocity 列"))
-            return
-        self.map_hint.setText(tr("红=比参考慢 绿=更快 · 每100m"))
-        self.track_map.set_path(path)
-        compare = self.compare or {}
-        self.track_map.set_delta(compare.get("distance"), compare.get("delta"))
-        self._map_pacenotes()
-        distances = [item["distance"] for item in run.incidents]
-        majors = [bool(item.get("major")) for item in run.incidents]
-        self.track_map.set_incidents(distances, majors)
-        self.track_map.set_cursor(self._cursor_x)
+        try:
+            path = getattr(self, "_map_path", None)
+            if getattr(self, "_map_run_id", None) != run.id:
+                path = acr_track.build_path(run)
+                self._map_path = path
+                self._map_run_id = run.id
+            if path is None:
+                self.track_map.show_message(tr("此 run 无赛道数据"))
+                self.map_hint.setText(tr("需要 velocity 列"))
+                return
+            self.map_hint.setText(tr("红=比参考慢 绿=更快 · 每100m"))
+            self.track_map.set_path(path)
+            compare = self.compare or {}
+            self.track_map.set_delta(compare.get("distance"), compare.get("delta"))
+            self._map_pacenotes()
+            distances = [item["distance"] for item in run.incidents]
+            majors = [bool(item.get("major")) for item in run.incidents]
+            self.track_map.set_incidents(distances, majors)
+            self.track_map.set_cursor(self._cursor_x)
+            self.track_map.update()
+        except Exception as exc:  # noqa: BLE001
+            # A broken path must never leave an empty panel that only a
+            # restart can fix: drop the cache and show the reason instead.
+            self._map_path = None
+            self._map_run_id = None
+            self.track_map.show_message(f"{type(exc).__name__}: {exc}")
 
     def _map_pacenotes(self) -> None:
         pairs = list(getattr(self, "_pacenote_notes", []) or [])
@@ -3511,8 +3529,16 @@ class TelemetryWindow(QMainWindow):
                 combo.setItemData(index, tooltip, Qt.ItemDataRole.ToolTipRole)
         if selected_id:
             index = combo.findData(selected_id)
-            if index >= 0:
-                combo.setCurrentIndex(index)
+        else:
+            index = -1
+        if index < 0:
+            # Never leave the picker sitting on a track header: its data is
+            # empty, and every caller would then skip updating the charts and
+            # the map, which looks like a frozen window until a restart.
+            index = next((i for i in range(combo.count())
+                          if combo.itemData(i) is not None), -1)
+        if index >= 0:
+            combo.setCurrentIndex(index)
         combo.blockSignals(False)
 
     def _rebuild_combos(self, current_id=None, reference_id=None) -> None:
@@ -3626,6 +3652,7 @@ class TelemetryWindow(QMainWindow):
             (run for run in self.runs
              if run.id == self.current_combo.currentData()), None)
         if current is None:
+            self._rebuild_combos()
             return
         self.current = current
         hint = ""
@@ -3649,6 +3676,9 @@ class TelemetryWindow(QMainWindow):
 
     def _on_reference_changed(self, _index: int = 0) -> None:
         if self._updating:
+            return
+        if self.reference_combo.currentData() is None:
+            self._rebuild_combos()
             return
         if self._ref_auto:
             self._set_ref_auto(False)
@@ -3755,10 +3785,22 @@ class TelemetryWindow(QMainWindow):
                 role=role, label=run.label, n=removed))
 
     def _apply_selection(self) -> None:
-        current_id = self.current_combo.currentData()
-        reference_id = self.reference_combo.currentData()
-        current = next((r for r in self.runs if r.id == current_id), None)
-        reference = next((r for r in self.runs if r.id == reference_id), None)
+        current = next(
+            (run for run in self.runs
+             if run.id == self.current_combo.currentData()), None)
+        reference = next(
+            (run for run in self.runs
+             if run.id == self.reference_combo.currentData()), None)
+        if (current is None or reference is None) and self.runs:
+            # A header item or a stale id ended up selected; repopulate the
+            # pickers instead of silently freezing the whole analysis view.
+            self._rebuild_combos()
+            current = next(
+                (run for run in self.runs
+                 if run.id == self.current_combo.currentData()), None)
+            reference = next(
+                (run for run in self.runs
+                 if run.id == self.reference_combo.currentData()), None)
         if current is None or reference is None:
             return
         self.current = current
