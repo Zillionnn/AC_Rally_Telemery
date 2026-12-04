@@ -228,6 +228,14 @@ EN = {
     "无": "No",
     "选择": "Select",
     "取消": "Cancel",
+    "对比视频": "Compare videos",
+    "左右分屏：左边当前跑次，右边参考跑次，同步播放":
+        "Side by side: current run on the left, reference on the right, "
+        "played in sync",
+    "参考与当前是同一圈": "Reference is the same run",
+    "参考无录像": "Reference has no video",
+    "参考录像打不开": "Reference video cannot be opened",
+    "参考就绪": "Reference ready",
     "油门 当前": "Throttle current",
     "刹车 当前": "Brake current",
     "油门 参考": "Throttle ref",

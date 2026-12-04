@@ -1055,13 +1055,15 @@ class TelemetryWindow(QMainWindow):
         self._manual_video = None
         self._video_sync_guard = False
         self._video_offset_override = {}
+        self._ref_player = None
+        self._last_ref_frame = None
         self._map_run_id = None
         # cursor/axis updates are coalesced to ~30Hz: every mouse move otherwise
         # repaints all six plots and the map, which costs ~60ms per event
         self._video_resize_timer = QTimer(self)
         self._video_resize_timer.setSingleShot(True)
         self._video_resize_timer.setInterval(150)
-        self._video_resize_timer.timeout.connect(self._paint_video_frame)
+        self._video_resize_timer.timeout.connect(self._paint_video_frames)
         self._cursor_timer = QTimer(self)
         self._cursor_timer.setSingleShot(True)
         self._cursor_timer.setInterval(33)
@@ -1402,7 +1404,40 @@ class TelemetryWindow(QMainWindow):
         )
         self.video_view.setText(tr("尚无录像\n开启自动录像后按赛段生成"))
         self.video_view.installEventFilter(self)
-        vbox.addWidget(self.video_view, 1)
+
+        self.video_area = QWidget()
+        video_row = QHBoxLayout(self.video_area)
+        video_row.setContentsMargins(0, 0, 0, 0)
+        video_row.setSpacing(4)
+        current_box = QVBoxLayout()
+        current_box.setSpacing(2)
+        self.current_video_caption = QLabel(tr("当前"))
+        self.current_video_caption.setObjectName("cardHint")
+        self.current_video_caption.hide()
+        current_box.addWidget(self.current_video_caption)
+        current_box.addWidget(self.video_view, 1)
+        video_row.addLayout(current_box, 1)
+
+        self.ref_video_frame = QFrame()
+        ref_box = QVBoxLayout(self.ref_video_frame)
+        ref_box.setContentsMargins(0, 0, 0, 0)
+        ref_box.setSpacing(2)
+        self.ref_video_caption = QLabel(tr("参考"))
+        self.ref_video_caption.setObjectName("cardHint")
+        ref_box.addWidget(self.ref_video_caption)
+        self.ref_video_view = QLabel()
+        self.ref_video_view.setObjectName("videoView")
+        self.ref_video_view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ref_video_view.setMinimumHeight(96)
+        self.ref_video_view.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored
+        )
+        self.ref_video_view.setText(tr("参考无录像"))
+        self.ref_video_view.installEventFilter(self)
+        ref_box.addWidget(self.ref_video_view, 1)
+        self.ref_video_frame.hide()
+        video_row.addWidget(self.ref_video_frame, 1)
+        vbox.addWidget(self.video_area, 1)
 
         transport = QHBoxLayout()
         transport.setSpacing(4)
@@ -1421,6 +1456,11 @@ class TelemetryWindow(QMainWindow):
         self.video_time.setObjectName("cardHint")
         transport.addWidget(self.video_time)
         transport.addStretch(1)
+        self.compare_video = QCheckBox(tr("对比视频"))
+        self.compare_video.setToolTip(
+            tr("左右分屏：左边当前跑次，右边参考跑次，同步播放"))
+        self.compare_video.toggled.connect(self._on_toggle_compare)
+        transport.addWidget(self.compare_video)
         self.video_follow = QCheckBox(tr("跟随"))
         self.video_follow.setToolTip(tr("播放时图表光标和地图跟着视频走"))
         self.video_follow.setChecked(True)
@@ -2184,7 +2224,8 @@ class TelemetryWindow(QMainWindow):
                 self._handle_chart_wheel(obj, event)
                 return True
         elif event_type == QEvent.Type.Resize:
-            if obj is getattr(self, "video_view", None):
+            if obj in (getattr(self, "video_view", None),
+                       getattr(self, "ref_video_view", None)):
                 # the picture is a scaled pixmap, so it keeps its old size
                 # until the next decoded frame unless we repaint it here.
                 # Rescaling a 1080p frame is not cheap, so coalesce a burst of
@@ -3221,13 +3262,16 @@ class TelemetryWindow(QMainWindow):
         self._player.state_changed.connect(self._on_video_state)
         self._player.error.connect(self._on_video_play_error)
 
-    def _video_offset(self) -> float:
+    def _offset_for(self, run) -> float:
         override = getattr(self, "_video_offset_override", {})
-        key = self.current.id if self.current else None
+        key = run.id if run else None
         if key in override:
             return float(override[key])
-        meta = (self.current.meta if self.current else {}) or {}
+        meta = (run.meta if run else {}) or {}
         return float(meta.get("video_offset", 0.0) or 0.0)
+
+    def _video_offset(self) -> float:
+        return self._offset_for(self.current)
 
     def _video_path_for(self, run) -> Path | None:
         name = (run.meta or {}).get("video") if run else None
@@ -3261,16 +3305,156 @@ class TelemetryWindow(QMainWindow):
             self._set_replay_state(tr("无录像"))
             self.video_time.setText("0:00.0 / —")
             self.play_btn.setEnabled(False)
+            self._load_ref_video()
             return
         if not player.load(path):
             self._set_replay_state(tr("录像打不开"))
             self.play_btn.setEnabled(False)
+            self._load_ref_video()
             return
         self.play_btn.setEnabled(True)
         label = tr("外部录像 · 需对齐") if self._manual_video else tr("录像就绪")
         self._set_replay_state(f"{label} {acr_data.format_time(player.duration)}")
         self.video_time.setText(
             f"0:00.0 / {acr_data.format_time(player.duration)}")
+        self._load_ref_video()
+
+    # --- side-by-side reference video -------------------------------------
+    def _compare_on(self) -> bool:
+        return bool(getattr(self, "compare_video", None) is not None
+                    and self.compare_video.isChecked())
+
+    def _setup_ref_player(self):
+        player = getattr(self, "_ref_player", None)
+        if player is None:
+            player = acr_play.VideoPlayer(self)
+            player.frame_ready.connect(self._on_ref_frame)
+            player.error.connect(self._on_ref_video_error)
+            player.set_muted(True)
+            self._ref_player = player
+        return player
+
+    def _load_ref_video(self) -> None:
+        """Load (or clear) the reference recording for the split view."""
+        view = getattr(self, "ref_video_view", None)
+        if view is None:
+            return
+        self._last_ref_frame = None
+        player = getattr(self, "_ref_player", None)
+        if player is not None:
+            player.stop()
+        reference = getattr(self, "reference", None)
+        if not self._compare_on():
+            return
+        if self.current is not None and reference is not None \
+                and reference.id == self.current.id:
+            view.setPixmap(QPixmap())
+            view.setText(tr("参考与当前是同一圈"))
+            return
+        path = self._video_path_for(reference)
+        if path is None:
+            view.setPixmap(QPixmap())
+            view.setText(tr("参考无录像"))
+            return
+        player = self._setup_ref_player()
+        if not player.load(path):
+            view.setPixmap(QPixmap())
+            view.setText(tr("参考录像打不开"))
+            return
+        view.setPixmap(QPixmap())
+        view.setText(tr("参考就绪"))
+
+    def _ref_time_for(self, current_time: float) -> float | None:
+        """Reference video time that matches `current_time` on the current run."""
+        reference = getattr(self, "reference", None)
+        if reference is None or self.current is None \
+                or reference.id == self.current.id:
+            return None
+        delta = self._offset_for(reference) - self._offset_for(self.current)
+        return max(0.0, float(current_time) + delta)
+
+    def _ref_target(self) -> float | None:
+        """Reference video time that matches the current video position."""
+        player = getattr(self, "_player", None)
+        if player is None or player._thread is None:
+            return None
+        return self._ref_time_for(float(player._thread.playhead))
+
+    def _seek_ref(self, target: float, play: bool = False) -> None:
+        if not self._compare_on():
+            return
+        player = getattr(self, "_ref_player", None)
+        if player is None or player._container is None:
+            return
+        player.seek(target)
+        if play:
+            if player.state_name != "playing":
+                player.play(from_seconds=target)
+        else:
+            # VideoPlayer.seek() resumes a paused player so the decode thread
+            # can apply the seek; pause again once the seek has landed.
+            QTimer.singleShot(250, player.pause)
+
+    def _sync_ref(self, play: bool = False) -> None:
+        target = self._ref_target()
+        if target is None:
+            return
+        self._seek_ref(target, play)
+
+    def _sync_ref_at(self, current_time: float, play: bool = False) -> None:
+        target = self._ref_time_for(current_time)
+        if target is None:
+            return
+        self._seek_ref(target, play)
+
+    def _pause_ref(self) -> None:
+        player = getattr(self, "_ref_player", None)
+        if player is not None and player.state_name == "playing":
+            player.pause()
+
+    def _on_toggle_compare(self, checked: bool) -> None:
+        if getattr(self, "ref_video_frame", None) is not None:
+            self.ref_video_frame.setVisible(bool(checked))
+        if getattr(self, "current_video_caption", None) is not None:
+            self.current_video_caption.setVisible(bool(checked))
+        if checked:
+            self._load_ref_video()
+            player = getattr(self, "_player", None)
+            if player is not None and player.state_name == "playing":
+                self._sync_ref(play=True)
+        else:
+            player = getattr(self, "_ref_player", None)
+            if player is not None:
+                player.stop()
+
+    def _on_ref_frame(self, image, _when: float) -> None:
+        if image.isNull():
+            return
+        self._last_ref_frame = image
+        self._paint_ref_frame()
+
+    def _paint_ref_frame(self) -> None:
+        image = getattr(self, "_last_ref_frame", None)
+        view = getattr(self, "ref_video_view", None)
+        if view is None or image is None or image.isNull():
+            return
+        pixmap = QPixmap.fromImage(image).scaled(
+            view.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        view.setText("")
+        view.setPixmap(pixmap)
+
+    def _paint_video_frames(self) -> None:
+        self._paint_video_frame()
+        self._paint_ref_frame()
+
+    def _on_ref_video_error(self, message: str) -> None:
+        view = getattr(self, "ref_video_view", None)
+        if view is not None:
+            view.setPixmap(QPixmap())
+            view.setText(tr("参考录像打不开") + f"\n{message}")
 
     def _seek_video_to_distance(self, distance: float, play: bool = True) -> None:
         player = getattr(self, "_player", None)
@@ -3284,18 +3468,26 @@ class TelemetryWindow(QMainWindow):
         if play and player.state_name != "playing":
             player.play(from_seconds=seconds)
         self._video_sync_guard = False
+        self._sync_ref_at(seconds, play=play and player.state_name == "playing")
 
     def _nudge_video(self, seconds: float) -> None:
         player = getattr(self, "_player", None)
         if player is None or player._container is None:
             return
-        player.seek((player._thread.playhead if player._thread else 0.0) + seconds)
+        position = (player._thread.playhead if player._thread else 0.0) + seconds
+        position = max(0.0, position)
+        player.seek(position)
+        self._sync_ref_at(position, play=player.state_name == "playing")
 
     def _on_play_toggle(self) -> None:
         player = getattr(self, "_player", None)
         if player is None or player._container is None:
             return
         player.toggle()
+        if player.state_name == "playing":
+            self._sync_ref(play=True)
+        else:
+            self._pause_ref()
 
     def _on_volume_changed(self, value: int) -> None:
         player = getattr(self, "_player", None)
@@ -3334,6 +3526,7 @@ class TelemetryWindow(QMainWindow):
             f"{acr_data.format_time(seconds)} / "
             f"{acr_data.format_time(player.duration)}"
         )
+        self._drift_correct_ref()
         if self._video_sync_guard or not self.video_follow.isChecked():
             return
         if self.current is None or player._thread is None:
@@ -3348,10 +3541,27 @@ class TelemetryWindow(QMainWindow):
             self._cursor_timer.start()
         self._video_sync_guard = False
 
+    def _drift_correct_ref(self) -> None:
+        """Re-seek the reference only when both players really drifted apart."""
+        if not self._compare_on():
+            return
+        ref = getattr(self, "_ref_player", None)
+        if ref is None or ref._thread is None:
+            return
+        if ref.state_name != "playing":
+            return
+        target = self._ref_target()
+        if target is None:
+            return
+        if abs(float(ref._thread.playhead) - target) > 0.5:
+            self._seek_ref(target, play=True)
+
     def _on_video_state(self, state: str) -> None:
         if self.play_btn is None:
             return
         self.play_btn.setText(tr("暂停") if state == "playing" else tr("播放"))
+        if state != "playing":
+            self._pause_ref()
 
     def _on_video_play_error(self, message: str) -> None:
         self.status.showMessage(message)
@@ -3368,6 +3578,8 @@ class TelemetryWindow(QMainWindow):
         offset = self._stage_time_at(self._cursor_x) - position
         self._video_offset_override[key] = offset
         player.pause()
+        self._pause_ref()
+        self._sync_ref(play=False)
         self._set_replay_state(
             tr("已对齐 {dist:,.0f}m ↔ {time}").format(
                 dist=self._cursor_x, time=acr_data.format_time(position)))
