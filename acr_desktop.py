@@ -806,12 +806,15 @@ class RunPickerDialog(QDialog):
     COLUMNS = ("日期", "成绩", "车", "赛道", "视频")
 
     def __init__(self, parent, runs, selected_id=None, title: str = "",
-                 directory: Path | None = None):
+                 directory: Path | None = None,
+                 stage: tuple[str, str] | None = None, on_delete=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(820, 540)
         self._runs = list(runs)
         self._directory = Path(directory) if directory else None
+        self._stage = stage or ("", "")   # (track, configuration), lowercase
+        self._on_delete = on_delete
         self._sort_column = 1          # 成绩
         self._sort_desc = False        # fastest first
         self._chosen = selected_id
@@ -821,14 +824,12 @@ class RunPickerDialog(QDialog):
         layout.setSpacing(8)
         filters = QHBoxLayout()
         filters.setSpacing(6)
+        self.stage_only = QCheckBox(tr("只看当前赛道"))
+        self.stage_only.setToolTip(tr("勾选：只列当前跑次所在赛道的记录"))
+        self.stage_only.setEnabled(bool(self._stage[0]))
+        filters.addWidget(self.stage_only)
         self.track_combo = QComboBox()
-        self.track_combo.addItem(tr("全部赛道"), "")
-        counts: dict[str, int] = {}
-        for run in self._runs:
-            counts[self._track(run)] = counts.get(self._track(run), 0) + 1
-        for track in sorted(counts):
-            label = track or tr("未知赛道")
-            self.track_combo.addItem(f"{label} · {counts[track]}", track)
+        self._fill_track_combo()
         self.track_combo.currentIndexChanged.connect(self._populate)
         filters.addWidget(self.track_combo, 1)
         self.search_edit = QLineEdit()
@@ -857,6 +858,12 @@ class RunPickerDialog(QDialog):
         layout.addWidget(self.table, 1)
 
         buttons = QHBoxLayout()
+        self.delete_btn = QPushButton(tr("删除选中跑次"))
+        self.delete_btn.setToolTip(
+            tr("删除选中的跑次：CSV、meta 和视频一起删掉（会先确认）"))
+        self.delete_btn.setEnabled(False)
+        self.delete_btn.clicked.connect(self._delete_selected)
+        buttons.addWidget(self.delete_btn)
         buttons.addStretch(1)
         cancel = QPushButton(tr("取消"))
         cancel.clicked.connect(self.reject)
@@ -867,7 +874,71 @@ class RunPickerDialog(QDialog):
         buttons.addWidget(choose)
         layout.addLayout(buttons)
 
+        self.table.itemSelectionChanged.connect(self._on_selection_changed)
+        self.stage_only.toggled.connect(self._on_stage_only_toggled)
+        if self._stage[0]:
+            self.stage_only.setChecked(True)
         self._populate()
+
+    def _fill_track_combo(self) -> None:
+        """Fill the stage filter, keeping the current choice when possible."""
+        previous = self.track_combo.currentData()
+        self.track_combo.blockSignals(True)
+        self.track_combo.clear()
+        self.track_combo.addItem(tr("全部赛道"), "")
+        counts: dict[str, int] = {}
+        for run in self._runs:
+            counts[self._track(run)] = counts.get(self._track(run), 0) + 1
+        for track in sorted(counts):
+            label = track or tr("未知赛道")
+            self.track_combo.addItem(f"{label} · {counts[track]}", track)
+        index = self.track_combo.findData(previous) if previous else 0
+        self.track_combo.setCurrentIndex(max(0, index))
+        self.track_combo.blockSignals(False)
+
+    def _on_stage_only_toggled(self, checked: bool) -> None:
+        """The stage filter and the toggle drive the same list, so keep them
+        in sync: checked pins the combo to the current stage, unchecked hands
+        the combo back and shows every stage."""
+        self.track_combo.blockSignals(True)
+        self.track_combo.setEnabled(not checked)
+        index = 0
+        if checked:
+            # The combo keeps the display-cased track, the stage key is
+            # lowercase, so compare case-insensitively instead of findData.
+            for position in range(self.track_combo.count()):
+                data = str(self.track_combo.itemData(position) or "")
+                if data.strip().lower() == self._stage[0]:
+                    index = position
+                    break
+        self.track_combo.setCurrentIndex(index)
+        self.track_combo.blockSignals(False)
+        self._populate()
+
+    def _on_selection_changed(self) -> None:
+        model = self.table.selectionModel()
+        self.delete_btn.setEnabled(model is not None and model.hasSelection())
+
+    def _delete_selected(self) -> None:
+        """Delete the highlighted run through the window's guarded deleter."""
+        row = self.table.currentRow()
+        if row < 0 or self._on_delete is None:
+            return
+        item = self.table.item(row, 0)
+        if item is None:
+            return
+        run_id = item.data(Qt.ItemDataRole.UserRole)
+        run = next((candidate for candidate in self._runs
+                    if candidate.id == run_id), None)
+        if run is None or not self._on_delete(run):
+            return
+        self._runs = [candidate for candidate in self._runs
+                      if candidate.id != run_id]
+        if self._chosen == run_id:
+            self._chosen = None
+        self._fill_track_combo()
+        self._populate()
+        self.delete_btn.setEnabled(False)
 
     @staticmethod
     def _track(run) -> str:
@@ -894,11 +965,20 @@ class RunPickerDialog(QDialog):
 
     def _visible_runs(self) -> list:
         track = str(self.track_combo.currentData() or "")
+        stage_track, stage_config = self._stage
+        stage_only = bool(stage_track) and self.stage_only.isChecked()
         query = self.search_edit.text().strip().lower()
         out = []
         for run in self._runs:
             if track and self._track(run) != track:
                 continue
+            if stage_only:
+                if self._track(run).strip().lower() != stage_track:
+                    continue
+                config = str((run.meta or {}).get("track_configuration")
+                             or "").strip().lower()
+                if stage_config and config and config != stage_config:
+                    continue
             if query:
                 haystack = " ".join((
                     str(run.label),
@@ -3893,8 +3973,10 @@ class TelemetryWindow(QMainWindow):
         is_current = role == "current"
         combo = self.current_combo if is_current else self.reference_combo
         title = tr("选择当前跑次") if is_current else tr("选择参考跑次")
-        dialog = RunPickerDialog(self, self.runs, combo.currentData(), title,
-                                 self.directory)
+        stage = self._track_key(self.current) if self.current is not None else None
+        dialog = RunPickerDialog(
+            self, self.runs, combo.currentData(), title, self.directory,
+            stage, lambda run: self._delete_run(run, tr("所选")))
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         index = combo.findData(dialog.selected_id())
@@ -4056,14 +4138,14 @@ class TelemetryWindow(QMainWindow):
     def _on_delete_reference(self) -> None:
         self._delete_run(self.reference, tr("参考"))
 
-    def _delete_run(self, run, role: str, confirm: bool = True) -> None:
+    def _delete_run(self, run, role: str, confirm: bool = True) -> bool:
         """Delete a run's files behind an explicit confirmation."""
         if run is None:
-            return
+            return False
         paths = self._run_file_paths(run)
         if not paths:
             self.status.showMessage(tr("这条跑次没有可删除的文件"))
-            return
+            return False
         names = {path.name for path in paths}
         others = [other for other in self.runs if other.id != run.id]
         sharing = [other for other in others
@@ -4093,7 +4175,7 @@ class TelemetryWindow(QMainWindow):
             if confirm else QMessageBox.StandardButton.Yes
         )
         if answer != QMessageBox.StandardButton.Yes:
-            return
+            return False
         player = getattr(self, "_player", None)
         if player is not None:
             try:
@@ -4115,6 +4197,7 @@ class TelemetryWindow(QMainWindow):
         self.status.showMessage(
             tr("已删除{role}跑次「{label}」（{n} 个文件）").format(
                 role=role, label=run.label, n=removed))
+        return True
 
     def _apply_selection(self) -> None:
         current = next(

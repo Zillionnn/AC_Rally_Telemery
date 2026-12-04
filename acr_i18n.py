@@ -212,6 +212,12 @@ EN = {
     "只看当前赛道": "Current stage only",
     "勾选：两个下拉框只列当前跑次所在赛道的记录":
         "Checked: both pickers only list runs of the current stage",
+    "勾选：只列当前跑次所在赛道的记录":
+        "Checked: only list runs of the current stage",
+    "删除选中跑次": "Delete selected run",
+    "删除选中的跑次：CSV、meta 和视频一起删掉（会先确认）":
+        "Delete the selected run: csv, meta and video, after a confirmation",
+    "所选": "selected",
     "未知赛道": "Unknown stage",
     "选择跑次…": "Pick a run…",
     "打开跑次表格（默认按成绩排序）":
