@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGraphicsItem,
@@ -795,6 +796,172 @@ class TrackMap(pg.PlotWidget):
             self.distance_hovered.emit(distance)
 
 
+class RunPickerDialog(QDialog):
+    """Sortable run table that replaces the ever-growing picker dropdowns.
+
+    Default order is fastest lap first, so a track with dozens of runs still
+    shows what matters at the top; headers re-sort by date, car or stage.
+    """
+
+    COLUMNS = ("日期", "成绩", "车", "赛道", "视频")
+
+    def __init__(self, parent, runs, selected_id=None, title: str = "",
+                 directory: Path | None = None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(820, 540)
+        self._runs = list(runs)
+        self._directory = Path(directory) if directory else None
+        self._sort_column = 1          # 成绩
+        self._sort_desc = False        # fastest first
+        self._chosen = selected_id
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        filters = QHBoxLayout()
+        filters.setSpacing(6)
+        self.track_combo = QComboBox()
+        self.track_combo.addItem(tr("全部赛道"), "")
+        counts: dict[str, int] = {}
+        for run in self._runs:
+            counts[self._track(run)] = counts.get(self._track(run), 0) + 1
+        for track in sorted(counts):
+            label = track or tr("未知赛道")
+            self.track_combo.addItem(f"{label} · {counts[track]}", track)
+        self.track_combo.currentIndexChanged.connect(self._populate)
+        filters.addWidget(self.track_combo, 1)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText(tr("搜索：车 / 日期 / 赛道"))
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._populate)
+        filters.addWidget(self.search_edit, 1)
+        layout.addLayout(filters)
+
+        self.table = QTableWidget(0, len(self.COLUMNS))
+        self.table.setHorizontalHeaderLabels([tr(name) for name in self.COLUMNS])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSortingEnabled(False)
+        header = self.table.horizontalHeader()
+        header.setSortIndicatorShown(True)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.sectionClicked.connect(self._on_header_clicked)
+        self.table.cellDoubleClicked.connect(lambda *_: self._accept_chosen())
+        layout.addWidget(self.table, 1)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton(tr("取消"))
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        choose = QPushButton(tr("选择"))
+        choose.setDefault(True)
+        choose.clicked.connect(self._accept_chosen)
+        buttons.addWidget(choose)
+        layout.addLayout(buttons)
+
+        self._populate()
+
+    @staticmethod
+    def _track(run) -> str:
+        return str((run.meta or {}).get("track") or "").strip()
+
+    def _has_video(self, run) -> bool:
+        video = str((run.meta or {}).get("video") or "")
+        if not video:
+            return False
+        if self._directory is None:
+            return True
+        return (self._directory / "videos" / video).exists()
+
+    def _sort_key(self, run, column: int):
+        if column == 1:
+            return float(run.summary.get("time", 0.0) or 0.0)
+        if column == 0:
+            return TelemetryWindow._run_stamp(run)
+        if column == 2:
+            return str((run.meta or {}).get("car_model") or "").lower()
+        if column == 3:
+            return self._track(run).lower()
+        return self._has_video(run)
+
+    def _visible_runs(self) -> list:
+        track = str(self.track_combo.currentData() or "")
+        query = self.search_edit.text().strip().lower()
+        out = []
+        for run in self._runs:
+            if track and self._track(run) != track:
+                continue
+            if query:
+                haystack = " ".join((
+                    str(run.label),
+                    str((run.meta or {}).get("car_model") or ""),
+                    self._track(run),
+                )).lower()
+                if query not in haystack:
+                    continue
+            out.append(run)
+        out.sort(key=lambda run: self._sort_key(run, self._sort_column),
+                 reverse=self._sort_desc)
+        return out
+
+    def _populate(self, *_args) -> None:
+        runs = self._visible_runs()
+        self.table.setRowCount(len(runs))
+        for row, run in enumerate(runs):
+            meta = run.meta or {}
+            cells = (
+                str(run.label),
+                acr_data.format_time(float(run.summary.get("time", 0.0) or 0.0)),
+                str(meta.get("car_model") or ""),
+                self._track(run),
+                tr("有") if self._has_video(run) else tr("无"),
+            )
+            for column, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, run.id)
+                if column == 1:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight
+                                          | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(row, column, item)
+            if run.id == self._chosen:
+                self.table.selectRow(row)
+                self.table.scrollToItem(self.table.item(row, 0))
+        header = self.table.horizontalHeader()
+        header.setSortIndicator(self._sort_column,
+                                Qt.SortOrder.DescendingOrder if self._sort_desc
+                                else Qt.SortOrder.AscendingOrder)
+
+    def _on_header_clicked(self, column: int) -> None:
+        if column == self._sort_column:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_column = column
+            self._sort_desc = column != 1
+        self._populate()
+
+    def _accept_chosen(self) -> None:
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        item = self.table.item(row, 0)
+        if item is None:
+            return
+        self._chosen = item.data(Qt.ItemDataRole.UserRole)
+        self.accept()
+
+    def selected_id(self):
+        return self._chosen
+
+
 class Loader(QThread):
     loaded = Signal(object)
     failed = Signal(str)
@@ -1022,6 +1189,15 @@ class TelemetryWindow(QMainWindow):
         self.current_combo.setMinimumWidth(300)
         self.current_combo.currentIndexChanged.connect(self._on_current_changed)
         layout.addWidget(self.current_combo)
+        self.current_combo.hide()
+        self.current_pick_btn = QPushButton(tr("选择跑次…"))
+        self.current_pick_btn.setMinimumWidth(300)
+        self.current_pick_btn.setMaximumWidth(360)
+        self.current_pick_btn.setStyleSheet("text-align:left;padding-left:8px;")
+        self.current_pick_btn.setToolTip(tr("打开跑次表格（默认按成绩排序）"))
+        self.current_pick_btn.clicked.connect(
+            lambda: self._open_run_picker("current"))
+        layout.addWidget(self.current_pick_btn)
         self.delete_current_btn = QPushButton(tr("删当前"))
         self.delete_current_btn.setToolTip(
             tr("删除当前跑次：CSV、meta 和视频一起删掉（会先确认）"))
@@ -1034,6 +1210,15 @@ class TelemetryWindow(QMainWindow):
         self.reference_combo.setMinimumWidth(300)
         self.reference_combo.currentIndexChanged.connect(self._on_reference_changed)
         layout.addWidget(self.reference_combo)
+        self.reference_combo.hide()
+        self.reference_pick_btn = QPushButton(tr("选择跑次…"))
+        self.reference_pick_btn.setMinimumWidth(300)
+        self.reference_pick_btn.setMaximumWidth(360)
+        self.reference_pick_btn.setStyleSheet("text-align:left;padding-left:8px;")
+        self.reference_pick_btn.setToolTip(tr("打开跑次表格（默认按成绩排序）"))
+        self.reference_pick_btn.clicked.connect(
+            lambda: self._open_run_picker("reference"))
+        layout.addWidget(self.reference_pick_btn)
         self.delete_reference_btn = QPushButton(tr("删参考"))
         self.delete_reference_btn.setToolTip(
             tr("删除参考跑次：CSV、meta 和视频一起删掉（会先确认）"))
@@ -1094,20 +1279,6 @@ class TelemetryWindow(QMainWindow):
         layout.addWidget(self.live_state)
         layout.addWidget(self.live_detail)
         layout.addStretch(1)
-        self.run_filter = QLineEdit()
-        self.run_filter.setPlaceholderText(tr("搜索：赛道 / 车 / 日期"))
-        self.run_filter.setClearButtonEnabled(True)
-        self.run_filter.setMinimumWidth(170)
-        self.run_filter.setMaximumWidth(220)
-        self.run_filter.setToolTip(tr("过滤“当前/参考”下拉框：输入赛道、车型或日期"))
-        self.run_filter.textChanged.connect(self._on_run_filter_changed)
-        layout.addWidget(self.run_filter)
-        self.same_stage_only = QCheckBox(tr("只看当前赛道"))
-        self.same_stage_only.setToolTip(
-            tr("勾选：两个下拉框只列当前跑次所在赛道的记录"))
-        self.same_stage_only.toggled.connect(self._on_same_stage_toggled)
-        layout.addWidget(self.same_stage_only)
-        layout.addSpacing(8)
         self.auto_check = QCheckBox(tr("自动录制"))
         self.auto_check.setChecked(True)
         self.auto_check.stateChanged.connect(self._on_auto_toggle)
@@ -3467,99 +3638,56 @@ class TelemetryWindow(QMainWindow):
         )
         return text, tooltip
 
-    def _matching_runs(self, current_run=None, keep_ids=()) -> list:
-        """Runs that pass the search box and the same-stage filter, newest
-        first inside their track.  Runs that are currently selected stay in
-        the list so the pickers never lose their selection."""
-        query = self.run_filter.text().strip().lower() if getattr(
-            self, "run_filter", None) is not None else ""
-        same_only = bool(getattr(self, "same_stage_only", None) is not None
-                         and self.same_stage_only.isChecked())
-        current_run = current_run if current_run is not None else self.current
-        keep = {run_id for run_id in keep_ids if run_id}
-        out = []
-        for run in self.runs:
-            if (same_only and current_run is not None
-                    and not self._same_track(current_run, run)
-                    and run.id not in keep):
-                continue
-            if query and run.id not in keep:
-                haystack = " ".join((
-                    str(run.label),
-                    str((run.meta or {}).get("car_model") or ""),
-                    self._run_track(run),
-                    " ".join(run.source_files or []),
-                )).lower()
-                if query not in haystack:
-                    continue
-            out.append(run)
-        return out
-
-    @classmethod
-    def _run_groups(cls, runs) -> list[tuple[str, list]]:
-        """Track groups, each newest-first, ordered by their newest run."""
-        groups: dict[str, list] = {}
-        for run in runs:
-            groups.setdefault(cls._run_track(run), []).append(run)
-        ordered = []
-        for track, items in groups.items():
-            items.sort(key=cls._run_stamp, reverse=True)
-            ordered.append((track, items))
-        ordered.sort(key=lambda pair: cls._run_stamp(pair[1][0]), reverse=True)
-        return ordered
-
     def _fill_combo(self, combo, runs, selected_id=None) -> None:
-        """Fill a picker with track headers and the runs under them."""
+        """Keep a flat id list in the hidden combo; the table dialog is the UI.
+
+        The combo stays the source of truth for the selection so every caller
+        keeps using currentData()/findData() as before.
+        """
         combo.blockSignals(True)
         combo.clear()
-        model = combo.model()
-        for track, items in self._run_groups(runs):
-            title = track or tr("未知赛道")
-            combo.addItem(f"— {title} · {len(items)} —")
-            header = model.item(combo.count() - 1)
-            if header is not None:
-                header.setSelectable(False)
-                header.setEnabled(False)
-                header.setData(None, Qt.ItemDataRole.UserRole)
-                header.setForeground(QBrush(QColor(C["muted"])))
-            for run in items:
-                text, tooltip = self._run_display(run, include_track=False)
-                combo.addItem(text, run.id)
-                index = combo.count() - 1
-                combo.setItemData(index, tooltip, Qt.ItemDataRole.ToolTipRole)
-        if selected_id:
-            index = combo.findData(selected_id)
-        else:
-            index = -1
-        if index < 0:
-            # Never leave the picker sitting on a track header: its data is
-            # empty, and every caller would then skip updating the charts and
-            # the map, which looks like a frozen window until a restart.
-            index = next((i for i in range(combo.count())
-                          if combo.itemData(i) is not None), -1)
+        for run in runs:
+            text, tooltip = self._run_display(run)
+            combo.addItem(text, run.id)
+            index = combo.count() - 1
+            combo.setItemData(index, tooltip, Qt.ItemDataRole.ToolTipRole)
+        index = combo.findData(selected_id) if selected_id else -1
+        if index < 0 and combo.count():
+            index = 0
         if index >= 0:
             combo.setCurrentIndex(index)
         combo.blockSignals(False)
 
-    def _rebuild_combos(self, current_id=None, reference_id=None) -> None:
-        """Rebuild both pickers from the current filter state."""
-        if not self.runs or getattr(self, "_updating", False):
+    def _sync_pickers(self) -> None:
+        """Show the selected runs on the two picker buttons."""
+        pairs = (
+            (self.current, getattr(self, "current_pick_btn", None)),
+            (self.reference, getattr(self, "reference_pick_btn", None)),
+        )
+        for run, button in pairs:
+            if button is None:
+                continue
+            if run is None:
+                button.setText(tr("选择跑次…"))
+                button.setToolTip("")
+                continue
+            text, tooltip = self._run_display(run, include_track=False)
+            button.setText(text)
+            button.setToolTip(tooltip)
+
+    def _open_run_picker(self, role: str) -> None:
+        if not self.runs:
             return
-        current_id = current_id or self.current_combo.currentData()
-        reference_id = reference_id or self.reference_combo.currentData()
-        current_run = next(
-            (run for run in self.runs if run.id == current_id), None)
-        runs = self._matching_runs(current_run, {current_id, reference_id})
-        self._updating = True
-        self._fill_combo(self.current_combo, runs, current_id)
-        self._fill_combo(self.reference_combo, runs, reference_id)
-        self._updating = False
-
-    def _on_run_filter_changed(self, _text: str) -> None:
-        self._rebuild_combos()
-
-    def _on_same_stage_toggled(self, _checked: bool) -> None:
-        self._rebuild_combos()
+        is_current = role == "current"
+        combo = self.current_combo if is_current else self.reference_combo
+        title = tr("选择当前跑次") if is_current else tr("选择参考跑次")
+        dialog = RunPickerDialog(self, self.runs, combo.currentData(), title,
+                                 self.directory)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        index = combo.findData(dialog.selected_id())
+        if index >= 0:
+            combo.setCurrentIndex(index)
 
 
     def set_runs(self, runs, current_id=None, reference_id=None) -> None:
@@ -3600,12 +3728,9 @@ class TelemetryWindow(QMainWindow):
                 else current_id
             )
 
-        current_run = next(
-            (run for run in self.runs if run.id == current_id), None)
-        listed = self._matching_runs(current_run, {current_id, reference_id})
         self._updating = True
-        self._fill_combo(self.current_combo, listed, current_id)
-        self._fill_combo(self.reference_combo, listed, reference_id)
+        self._fill_combo(self.current_combo, self.runs, current_id)
+        self._fill_combo(self.reference_combo, self.runs, reference_id)
         self._updating = False
         self._apply_selection()
         if reference_id == current_id and len(self.runs) > 1:
@@ -3652,7 +3777,6 @@ class TelemetryWindow(QMainWindow):
             (run for run in self.runs
              if run.id == self.current_combo.currentData()), None)
         if current is None:
-            self._rebuild_combos()
             return
         self.current = current
         hint = ""
@@ -3661,24 +3785,20 @@ class TelemetryWindow(QMainWindow):
             reference_id = self._auto_reference_id(current)
             if reference_id == current.id:
                 hint = tr("该赛道暂无其它记录，参考暂为当前圈")
+            self._set_reference_id(reference_id)
         elif reference_id == current.id:
             # A pinned reference that just became the current run would
             # compare a run with itself; drop the pin and match again.
             self._set_ref_auto(True)
             reference_id = self._auto_reference_id(current)
+            self._set_reference_id(reference_id)
             hint = tr("参考不能与当前为同一圈，已自动重选")
-        # The same-stage filter depends on the current run, so both pickers
-        # have to be rebuilt before the selection can be applied.
-        self._rebuild_combos(current.id, reference_id)
         self._apply_selection()
         if hint:
             self.status.showMessage(hint)
 
     def _on_reference_changed(self, _index: int = 0) -> None:
         if self._updating:
-            return
-        if self.reference_combo.currentData() is None:
-            self._rebuild_combos()
             return
         if self._ref_auto:
             self._set_ref_auto(False)
@@ -3690,9 +3810,9 @@ class TelemetryWindow(QMainWindow):
         if not checked or current is None:
             return
         reference_id = self._auto_reference_id(current)
+        self._set_reference_id(reference_id)
         hint = (tr("该赛道暂无其它记录，参考暂为当前圈")
                 if reference_id == current.id else "")
-        self._rebuild_combos(current.id, reference_id)
         self._apply_selection()
         if hint:
             self.status.showMessage(hint)
@@ -3792,9 +3912,14 @@ class TelemetryWindow(QMainWindow):
             (run for run in self.runs
              if run.id == self.reference_combo.currentData()), None)
         if (current is None or reference is None) and self.runs:
-            # A header item or a stale id ended up selected; repopulate the
-            # pickers instead of silently freezing the whole analysis view.
-            self._rebuild_combos()
+            # A stale id ended up selected; repopulate instead of silently
+            # freezing the whole analysis view.
+            self._updating = True
+            self._fill_combo(self.current_combo, self.runs,
+                             self.current_combo.currentData())
+            self._fill_combo(self.reference_combo, self.runs,
+                             self.reference_combo.currentData())
+            self._updating = False
             current = next(
                 (run for run in self.runs
                  if run.id == self.current_combo.currentData()), None)
@@ -3818,6 +3943,7 @@ class TelemetryWindow(QMainWindow):
         self._update_pace_notes()
         self._rebuild_map()
         self._load_run_video()
+        self._sync_pickers()
         self.status.showMessage(
             tr("{n} runs · {rate:.0f} Hz · {cur}  /  参考 {ref}").format(
                 n=len(self.runs), rate=current.summary["rate"],
